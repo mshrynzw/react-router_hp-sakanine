@@ -1,13 +1,18 @@
 import { useEffect, useMemo, useState } from "react";
-import { Calendar, Clock3 } from "lucide-react";
+import { Calendar } from "lucide-react";
 import { useLanguage } from "../contexts/LanguageContext";
 import { type ActivityItem, fetchLatestActivity } from "../lib/activityFeed";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+} from "../components/ui/dialog";
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const ONE_WEEK_MS = 7 * ONE_DAY_MS;
 const JST_OFFSET_HOURS = 9;
 const TIMELINE_STEP_HOURS = 2;
-const TIMELINE_PIVOT_HOUR = 12;
 const timelineLocaleByLang = {
   ja: "ja-JP",
   en: "en-US",
@@ -22,8 +27,23 @@ const offsetFromJstByLang = {
 } as const;
 const fallbackIconImage = new URL("../assets/images/icon.webp", import.meta.url)
   .href;
+const FALLBACK_DURATION_SECONDS = 2 * 60 * 60;
+const modalCopyByLang = {
+  ja: { start: "開始", end: "終了", open: "配信を開く" },
+  en: { start: "Start", end: "End", open: "Open stream" },
+  zh: { start: "开始", end: "结束", open: "打开直播" },
+  ko: { start: "시작", end: "종료", open: "방송 열기" },
+} as const;
 
 type PastVideo = ActivityItem & { startHour: number; durationSeconds?: number };
+type TimelineSegment = {
+  video: PastVideo;
+  startHour: number;
+  endHour: number;
+  showTitle: boolean;
+  continuesFromPrevious: boolean;
+  continuesToNext: boolean;
+};
 type TimelineConfig = {
   startHour: number;
   endHour: number;
@@ -31,13 +51,38 @@ type TimelineConfig = {
   totalHours: number;
 };
 
+const FULL_DAY_TIMELINE: TimelineConfig = {
+  startHour: 0,
+  endHour: 24,
+  columns: Array.from(
+    { length: 24 / TIMELINE_STEP_HOURS + 1 },
+    (_, index) => index * TIMELINE_STEP_HOURS,
+  ),
+  totalHours: 24,
+};
+
 function buildDayKey(timestamp: number): string {
   const d = new Date(timestamp);
   return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
 }
 
-function normalizeHourForTimeline(hour: number): number {
-  return hour < TIMELINE_PIVOT_HOUR ? hour + 24 : hour;
+function startOfDay(timestamp: number): number {
+  const d = new Date(timestamp);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+function startOfNextDay(timestamp: number): number {
+  const d = new Date(timestamp);
+  d.setHours(24, 0, 0, 0);
+  return d.getTime();
+}
+
+function getBarDurationSeconds(durationSeconds: number | undefined): number {
+  return Math.min(
+    Math.max(getStreamDurationSeconds(durationSeconds), 30 * 60),
+    12 * 60 * 60,
+  );
 }
 
 function getLanguageShiftMs(
@@ -46,12 +91,9 @@ function getLanguageShiftMs(
   return offsetFromJstByLang[language] * 60 * 60 * 1000;
 }
 
-function formatHourLabel(
-  baseHour: number,
-  language: keyof typeof timelineLocaleByLang,
-): string {
-  const shiftedHour = (baseHour + offsetFromJstByLang[language] + 24) % 24;
-  return `${shiftedHour}:00`;
+function formatHourLabel(baseHour: number): string {
+  if (baseHour === 24) return "24:00";
+  return `${baseHour}:00`;
 }
 
 function getTimezoneText(language: keyof typeof timelineLocaleByLang): string {
@@ -75,54 +117,6 @@ function formatTimelineRowLabel(
   return { weekday, monthDay: md };
 }
 
-function floorToStep(hour: number): number {
-  return Math.floor(hour / TIMELINE_STEP_HOURS) * TIMELINE_STEP_HOURS;
-}
-
-function ceilToStep(hour: number): number {
-  return Math.ceil(hour / TIMELINE_STEP_HOURS) * TIMELINE_STEP_HOURS;
-}
-
-function buildTimelineConfig(
-  groups: Array<{ videos: PastVideo[] }>,
-): TimelineConfig {
-  const flattened = groups.flatMap((group) => group.videos);
-  if (flattened.length === 0) {
-    const defaultColumns = [14, 16, 18, 20, 22, 24, 26, 28];
-    return {
-      startHour: 14,
-      endHour: 28,
-      columns: defaultColumns,
-      totalHours: 14,
-    };
-  }
-
-  let minStart = Number.POSITIVE_INFINITY;
-  let maxEnd = Number.NEGATIVE_INFINITY;
-  for (const video of flattened) {
-    const start = video.startHour;
-    const durationHours = Math.min(
-      Math.max((video.durationSeconds ?? 2 * 60 * 60) / 3600, 0.5),
-      12,
-    );
-    minStart = Math.min(minStart, start);
-    maxEnd = Math.max(maxEnd, start + durationHours);
-  }
-
-  const startHour = floorToStep(minStart);
-  const endHour = Math.max(startHour + TIMELINE_STEP_HOURS, ceilToStep(maxEnd));
-  const columns = Array.from(
-    { length: Math.floor((endHour - startHour) / TIMELINE_STEP_HOURS) + 1 },
-    (_, index) => startHour + index * TIMELINE_STEP_HOURS,
-  );
-  return {
-    startHour,
-    endHour,
-    columns,
-    totalHours: endHour - startHour,
-  };
-}
-
 function calcTimelineLeftPercent(
   startHour: number,
   timeline: TimelineConfig,
@@ -130,15 +124,39 @@ function calcTimelineLeftPercent(
   return ((startHour - timeline.startHour) / timeline.totalHours) * 100;
 }
 
+function getStreamDurationSeconds(durationSeconds: number | undefined): number {
+  return durationSeconds ?? FALLBACK_DURATION_SECONDS;
+}
+
 function calcTimelineWidthPercent(
-  durationSeconds: number | undefined,
+  startHour: number,
+  endHour: number,
   timeline: TimelineConfig,
 ): number {
-  const safeDurationSeconds = Math.min(
-    Math.max(durationSeconds ?? 2 * 60 * 60, 30 * 60),
-    12 * 60 * 60,
+  return ((endHour - startHour) / timeline.totalHours) * 100;
+}
+
+function formatStreamClock(
+  timestamp: number,
+  language: keyof typeof timelineLocaleByLang,
+): string {
+  const locale = timelineLocaleByLang[language];
+  const weekday = new Intl.DateTimeFormat(locale, { weekday: "short" }).format(
+    timestamp,
   );
-  return (safeDurationSeconds / (timeline.totalHours * 3600)) * 100;
+  const date = new Intl.DateTimeFormat(locale, {
+    month: "numeric",
+    day: "numeric",
+  }).format(timestamp);
+  const time = new Intl.DateTimeFormat(locale, {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(timestamp);
+  const useFullWidthParens = language === "ja" || language === "zh";
+  return useFullWidthParens
+    ? `${date}（${weekday}） ${time}`
+    : `${date} (${weekday}) ${time}`;
 }
 
 function ActivityThumbnail({
@@ -168,6 +186,12 @@ export default function SchedulePage() {
   const [items, setItems] = useState<ActivityItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [feedError, setFeedError] = useState<string | undefined>();
+  const [selectedVideo, setSelectedVideo] = useState<PastVideo | null>(null);
+  const [activeVideoKey, setActiveVideoKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedVideo(null);
+  }, [language]);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -199,8 +223,18 @@ export default function SchedulePage() {
   const groupedByDay = useMemo(() => {
     const now = Date.now();
     const from = now - ONE_WEEK_MS;
-    const byDay = new Map<string, PastVideo[]>();
+    const byDay = new Map<string, { date: number; segments: TimelineSegment[] }>();
     const shiftMs = getLanguageShiftMs(language);
+
+    const addSegment = (dayTimestamp: number, segment: TimelineSegment) => {
+      const key = buildDayKey(dayTimestamp);
+      const group = byDay.get(key) ?? {
+        date: startOfDay(dayTimestamp),
+        segments: [],
+      };
+      group.segments.push(segment);
+      byDay.set(key, group);
+    };
 
     for (const item of items) {
       if (item.publishedAt < from || item.publishedAt > now) continue;
@@ -209,29 +243,57 @@ export default function SchedulePage() {
         continue;
       const shiftedAt = item.publishedAt + shiftMs;
       const d = new Date(shiftedAt);
-      const startHour =
-        normalizeHourForTimeline(d.getHours()) + d.getMinutes() / 60;
-      const key = buildDayKey(shiftedAt);
-      const list = byDay.get(key) ?? [];
-      list.push({ ...item, publishedAt: shiftedAt, startHour });
-      byDay.set(key, list);
+      const startHour = d.getHours() + d.getMinutes() / 60;
+      const video: PastVideo = { ...item, publishedAt: shiftedAt, startHour };
+      const endAt =
+        shiftedAt + getBarDurationSeconds(item.durationSeconds) * 1000;
+      const nextDayStart = startOfNextDay(shiftedAt);
+
+      if (endAt <= nextDayStart) {
+        const endHour = Math.min(
+          24,
+          startHour + getBarDurationSeconds(item.durationSeconds) / 3600,
+        );
+        addSegment(shiftedAt, {
+          video,
+          startHour,
+          endHour,
+          showTitle: true,
+          continuesFromPrevious: false,
+          continuesToNext: false,
+        });
+        continue;
+      }
+
+      const secondHours = (endAt - nextDayStart) / 3600000;
+      addSegment(shiftedAt, {
+        video,
+        startHour,
+        endHour: 24,
+        showTitle: true,
+        continuesFromPrevious: false,
+        continuesToNext: secondHours > 0,
+      });
+      if (secondHours > 0) {
+        addSegment(nextDayStart, {
+          video,
+          startHour: 0,
+          endHour: Math.min(24, secondHours),
+          showTitle: false,
+          continuesFromPrevious: true,
+          continuesToNext: false,
+        });
+      }
     }
 
-    const sortedDays = Array.from(byDay.entries())
-      .map(([key, videos]) => ({
+    return Array.from(byDay.entries())
+      .map(([key, group]) => ({
         key,
-        date: videos[0]?.publishedAt ?? 0,
-        videos: videos.sort((a, b) => b.publishedAt - a.publishedAt),
+        date: group.date,
+        segments: group.segments.sort((a, b) => b.startHour - a.startHour),
       }))
       .sort((a, b) => b.date - a.date);
-
-    return sortedDays;
   }, [items, language]);
-
-  const timeline = useMemo(
-    () => buildTimelineConfig(groupedByDay),
-    [groupedByDay],
-  );
 
   return (
     <div className="w-full max-w-5xl mx-auto px-4 py-16">
@@ -250,26 +312,44 @@ export default function SchedulePage() {
         </h2>
 
         <div className="rounded-xl border border-primary/20 bg-[#050916]/80 overflow-hidden">
-          <div className="overflow-x-auto">
-            <div className="min-w-[1020px]">
-              <div className="grid grid-cols-[80px_1fr] border-b border-primary/20 bg-white/5">
-                <div className="sticky left-0 z-20 px-3 py-3 text-sm font-semibold text-muted-foreground bg-[#0a1124] border-r border-primary/15">
+          <div>
+            <div>
+              <div className="grid grid-cols-[56px_1fr] sm:grid-cols-[80px_1fr] border-b border-primary/20 bg-white/5">
+                <div className="px-2 py-3 text-xs sm:text-sm font-semibold text-muted-foreground bg-[#0a1124] border-r border-primary/15">
                   {getTimezoneText(language)}
                 </div>
-                <div
-                  className="grid"
-                  style={{
-                    gridTemplateColumns: `repeat(${timeline.columns.length}, minmax(0, 1fr))`,
-                  }}
-                >
-                  {timeline.columns.map((hour) => (
-                    <div
-                      key={hour}
-                      className="px-1 py-3 text-center text-sm font-semibold text-muted-foreground"
-                    >
-                      {formatHourLabel(hour % 24, language)}
-                    </div>
-                  ))}
+                <div className="relative h-11">
+                  <div className="absolute inset-y-0 right-2 left-2 sm:right-3 sm:left-3">
+                    {FULL_DAY_TIMELINE.columns.map((hour) => {
+                      const leftPercent =
+                        ((hour - FULL_DAY_TIMELINE.startHour) /
+                          FULL_DAY_TIMELINE.totalHours) *
+                        100;
+                      const isStart = hour === FULL_DAY_TIMELINE.startHour;
+                      const isEnd = hour === FULL_DAY_TIMELINE.endHour;
+                      const hideOnNarrow =
+                        !isStart && !isEnd && (hour % 4 !== 0 || hour >= 20);
+                      return (
+                        <div
+                          key={hour}
+                          className={
+                            isStart
+                              ? "absolute top-0 left-0 py-3 text-left text-[10px] sm:text-xs md:text-sm font-semibold text-muted-foreground"
+                              : isEnd
+                                ? "absolute top-0 right-0 py-3 text-right text-[10px] sm:text-xs md:text-sm font-semibold text-muted-foreground"
+                                : `absolute top-0 py-3 -translate-x-1/2 text-[10px] sm:text-xs md:text-sm font-semibold text-muted-foreground ${hideOnNarrow ? "hidden md:block" : ""}`
+                          }
+                          style={
+                            isStart || isEnd
+                              ? undefined
+                              : { left: `${leftPercent}%` }
+                          }
+                        >
+                          {formatHourLabel(hour)}
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 
@@ -291,93 +371,95 @@ export default function SchedulePage() {
                     return (
                       <div
                         key={group.key}
-                        className="grid grid-cols-[80px_1fr] border-b border-primary/15 last:border-b-0 min-h-[110px]"
+                        className="grid grid-cols-[56px_1fr] sm:grid-cols-[80px_1fr] border-b border-primary/15 last:border-b-0"
                       >
-                        <div className="sticky left-0 z-10 px-3 py-4 text-center border-r border-primary/10 bg-[#08122a]">
+                        <div className="px-2 py-4 text-center border-r border-primary/10 bg-[#08122a]">
                           <p className="text-sm font-semibold">
                             {rowLabel.weekday}
                           </p>
-                          <p className="text-sm text-muted-foreground">
+                          <p className="text-xs sm:text-sm text-muted-foreground">
                             {rowLabel.monthDay}
                           </p>
                         </div>
-                        <div className="relative px-3 py-3">
-                          <div
-                            className="absolute inset-y-0 left-3 right-3 grid pointer-events-none"
-                            style={{
-                              gridTemplateColumns: `repeat(${timeline.columns.length}, minmax(0, 1fr))`,
-                            }}
-                          >
-                            {timeline.columns.map((hour) => (
-                              <div
-                                key={hour}
-                                className="border-l border-primary/10 first:border-l-0"
-                              />
-                            ))}
+                        <div className="relative py-3">
+                          <div className="pointer-events-none absolute inset-y-0 right-2 left-2 sm:right-3 sm:left-3">
+                            {FULL_DAY_TIMELINE.columns.map((hour) => {
+                              if (
+                                hour === FULL_DAY_TIMELINE.startHour ||
+                                hour === FULL_DAY_TIMELINE.endHour
+                              ) {
+                                return null;
+                              }
+                              const leftPercent =
+                                ((hour - FULL_DAY_TIMELINE.startHour) /
+                                  FULL_DAY_TIMELINE.totalHours) *
+                                100;
+                              return (
+                                <div
+                                  key={hour}
+                                  className="absolute inset-y-0 border-l border-primary/10"
+                                  style={{ left: `${leftPercent}%` }}
+                                />
+                              );
+                            })}
                           </div>
 
-                          <div className="relative space-y-2">
-                            {group.videos.map((video) => {
-                              const leftPercent = calcTimelineLeftPercent(
-                                video.startHour,
-                                timeline,
+                          <div className="relative mx-2 sm:mx-3 space-y-1">
+                            {group.segments.map((segment) => {
+                              const leftPercent = Math.min(
+                                Math.max(
+                                  calcTimelineLeftPercent(
+                                    segment.startHour,
+                                    FULL_DAY_TIMELINE,
+                                  ),
+                                  0,
+                                ),
+                                100,
                               );
-                              const widthPercent = calcTimelineWidthPercent(
-                                video.durationSeconds,
-                                timeline,
+                              const widthPercent = Math.min(
+                                calcTimelineWidthPercent(
+                                  segment.startHour,
+                                  segment.endHour,
+                                  FULL_DAY_TIMELINE,
+                                ),
+                                100 - leftPercent,
                               );
-                              const clampedLeft = Math.min(
-                                Math.max(leftPercent, 0),
-                                96,
-                              );
-                              const clampedWidth = Math.min(
-                                Math.max(widthPercent, 8),
-                                75,
-                              );
-                              const locale = timelineLocaleByLang[language];
-                              const timeLabel = new Intl.DateTimeFormat(
-                                locale,
-                                {
-                                  hour: "2-digit",
-                                  minute: "2-digit",
-                                  hour12: false,
-                                },
-                              ).format(video.publishedAt);
+                              const radiusClass = segment.continuesFromPrevious
+                                ? "rounded-r-md"
+                                : segment.continuesToNext
+                                  ? "rounded-l-md"
+                                  : "rounded-md";
+                              const joinBorderClass = segment.continuesFromPrevious
+                                ? "border-l-0"
+                                : segment.continuesToNext
+                                  ? "border-r-0"
+                                  : "";
+                              const videoKey = `${segment.video.platform}-${segment.video.id}`;
+                              const isActive = activeVideoKey === videoKey;
                               return (
-                                <a
-                                  key={`${video.platform}-${video.id}`}
-                                  href={video.url}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="group relative block rounded-lg border border-primary/25 bg-[#090f25] hover:border-primary/50 transition-colors"
+                                <button
+                                  key={`${videoKey}-${group.key}`}
+                                  type="button"
+                                  title={segment.video.title}
+                                  onClick={() => setSelectedVideo(segment.video)}
+                                  onMouseEnter={() => setActiveVideoKey(videoKey)}
+                                  onMouseLeave={() => setActiveVideoKey(null)}
+                                  onFocus={() => setActiveVideoKey(videoKey)}
+                                  onBlur={() => setActiveVideoKey(null)}
+                                  className={`block h-7 overflow-hidden border text-left transition-colors ${radiusClass} ${joinBorderClass} ${
+                                    isActive
+                                      ? "border-primary/60 bg-primary/40"
+                                      : "border-primary/40 bg-primary/25"
+                                  }`}
                                   style={{
-                                    marginLeft: `${clampedLeft}%`,
-                                    width: `${clampedWidth}%`,
-                                    minWidth: "220px",
-                                    maxWidth: "520px",
+                                    marginLeft: `${leftPercent}%`,
+                                    width: `${Math.min(Math.max(widthPercent, 1.5), 100 - leftPercent)}%`,
                                   }}
                                 >
-                                  <div className="flex items-stretch min-h-[72px]">
-                                    <div className="flex-1 p-3">
-                                      <p className="text-xs text-primary/80 mb-1 flex items-center gap-1.5">
-                                        <Clock3 className="w-3.5 h-3.5" />
-                                        {timeLabel}
-                                      </p>
-                                      <p className="text-xs leading-snug line-clamp-2 group-hover:text-primary transition-colors w-1/2">
-                                        {video.title}
-                                      </p>
-                                    </div>
-                                    {video.thumbnail && (
-                                      <div className="w-24 shrink-0 border-l border-primary/20">
-                                        <ActivityThumbnail
-                                          src={video.thumbnail}
-                                          alt=""
-                                          className="h-full w-full object-cover"
-                                        />
-                                      </div>
-                                    )}
-                                  </div>
-                                </a>
+                                  <span className="block truncate px-1.5 text-[10px] leading-7 sm:text-xs">
+                                    {segment.showTitle ? segment.video.title : ""}
+                                  </span>
+                                </button>
                               );
                             })}
                           </div>
@@ -403,6 +485,60 @@ export default function SchedulePage() {
           )}
         </div>
       </div>
+
+      <Dialog
+        open={selectedVideo !== null}
+        onOpenChange={(open) => {
+          if (!open) setSelectedVideo(null);
+        }}
+      >
+        <DialogContent className="bg-[#060b1c] border-primary/30 sm:max-w-md">
+          {selectedVideo && (
+            <>
+              <DialogHeader>
+                <DialogTitle className="pr-6 text-left leading-snug">
+                  {selectedVideo.title}
+                </DialogTitle>
+              </DialogHeader>
+              <div className="overflow-hidden rounded-md border border-primary/20 bg-black/40">
+                <ActivityThumbnail
+                  src={selectedVideo.thumbnail ?? fallbackIconImage}
+                  alt=""
+                  className="aspect-video w-full object-cover"
+                />
+              </div>
+              <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
+                <dt className="text-muted-foreground">
+                  {modalCopyByLang[language].start}
+                </dt>
+                <dd>
+                  {formatStreamClock(selectedVideo.publishedAt, language)}
+                </dd>
+                <dt className="text-muted-foreground">
+                  {modalCopyByLang[language].end}
+                </dt>
+                <dd>
+                  {(() => {
+                    const endAt =
+                      selectedVideo.publishedAt +
+                      getStreamDurationSeconds(selectedVideo.durationSeconds) *
+                        1000;
+                    return formatStreamClock(endAt, language);
+                  })()}
+                </dd>
+              </dl>
+              <a
+                href={selectedVideo.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex w-full items-center justify-center rounded-lg border border-primary/50 bg-gradient-to-r from-primary to-primary/80 px-6 py-3 text-sm tracking-widest text-white shadow-lg shadow-primary/30 transition-all duration-300 hover:-translate-y-1 hover:from-primary/90 hover:to-primary/70 hover:shadow-xl hover:shadow-primary/40"
+              >
+                {modalCopyByLang[language].open}
+              </a>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
