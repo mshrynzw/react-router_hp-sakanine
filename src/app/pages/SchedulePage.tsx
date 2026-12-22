@@ -9,9 +9,8 @@ import {
   DialogTitle,
 } from "../components/ui/dialog";
 
-const ONE_DAY_MS = 24 * 60 * 60 * 1000;
-const ONE_WEEK_MS = 7 * ONE_DAY_MS;
 const JST_OFFSET_HOURS = 9;
+const SCHEDULE_DAY_COUNT = 7;
 const TIMELINE_STEP_HOURS = 2;
 const timelineLocaleByLang = {
   ja: "ja-JP",
@@ -222,26 +221,34 @@ export default function SchedulePage() {
 
   const groupedByDay = useMemo(() => {
     const now = Date.now();
-    const from = now - ONE_WEEK_MS;
-    const byDay = new Map<string, { date: number; segments: TimelineSegment[] }>();
     const shiftMs = getLanguageShiftMs(language);
+    const todayStart = startOfDay(now + shiftMs);
+    const rangeStartDate = new Date(todayStart);
+    rangeStartDate.setDate(rangeStartDate.getDate() - (SCHEDULE_DAY_COUNT - 1));
+    const rangeStart = rangeStartDate.getTime();
+    const byDay = new Map<string, { date: number; segments: TimelineSegment[] }>();
+
+    for (let i = 0; i < SCHEDULE_DAY_COUNT; i++) {
+      const day = new Date(todayStart);
+      day.setDate(day.getDate() - i);
+      const date = startOfDay(day.getTime());
+      byDay.set(buildDayKey(date), { date, segments: [] });
+    }
 
     const addSegment = (dayTimestamp: number, segment: TimelineSegment) => {
       const key = buildDayKey(dayTimestamp);
-      const group = byDay.get(key) ?? {
-        date: startOfDay(dayTimestamp),
-        segments: [],
-      };
+      const group = byDay.get(key);
+      if (!group) return;
       group.segments.push(segment);
-      byDay.set(key, group);
     };
 
     for (const item of items) {
-      if (item.publishedAt < from || item.publishedAt > now) continue;
+      if (item.publishedAt > now) continue;
       if (item.platform === "x") continue;
       if (!item.url.includes("youtube.com") && !item.url.includes("twitch.tv"))
         continue;
       const shiftedAt = item.publishedAt + shiftMs;
+      if (shiftedAt < rangeStart) continue;
       const d = new Date(shiftedAt);
       const startHour = d.getHours() + d.getMinutes() / 60;
       const video: PastVideo = { ...item, publishedAt: shiftedAt, startHour };
@@ -357,10 +364,6 @@ export default function SchedulePage() {
                 <p className="py-14 text-center text-muted-foreground">
                   {t.activityFeed.loading}
                 </p>
-              ) : groupedByDay.length === 0 ? (
-                <p className="py-14 text-center text-muted-foreground">
-                  {t.schedule.noSchedule}
-                </p>
               ) : (
                 <div>
                   {groupedByDay.map((group) => {
@@ -404,7 +407,7 @@ export default function SchedulePage() {
                             })}
                           </div>
 
-                          <div className="relative mx-2 sm:mx-3 space-y-1">
+                          <div className="relative mx-2 sm:mx-3 min-h-7 space-y-1">
                             {group.segments.map((segment) => {
                               const leftPercent = Math.min(
                                 Math.max(

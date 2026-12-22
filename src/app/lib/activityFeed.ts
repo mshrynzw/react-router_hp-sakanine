@@ -279,8 +279,8 @@ async function fetchTwitchLatest(
   return { items };
 }
 
-const MAX_PER_SOURCE = 6;
-const MAX_MERGED = 9;
+const MAX_PER_SOURCE = 20;
+const MAX_MERGED = 40;
 
 /**
  * YouTube（API キー）と Twitch（Client ID + OAuth トークン）から最新をマージして返す。
